@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Переводчик звонков</title>
+<style>
+  :root { --bg:#f6f7f5; --fg:#1d2420; --mute:#5d675f; --card:#ffffff; --line:#d9ded8; --accent:#1f6f5c; --accent-fg:#ffffff; --warn:#a4561c; }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg:#121714; --fg:#e6ebe7; --mute:#97a39a; --card:#1a211d; --line:#2c352f; --accent:#4cb89c; --accent-fg:#0b1511; --warn:#e0975a; color-scheme:dark; } }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; padding:16px }
+  main { max-width:1000px; margin:0 auto; display:grid; gap:16px }
+  h1 { font-size:20px; margin:0 }
+  h2 { font-size:13px; margin:0 0 8px; text-transform:uppercase; letter-spacing:.06em; color:var(--mute) }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px }
+  .lanes { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px }
+  label { display:grid; gap:4px; font-size:13px; color:var(--mute); min-width:0 }
+  input, select, button { font:inherit; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; min-width:0 }
+  button { cursor:pointer }
+  button.primary { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:600 }
+  button.primary.live { background:var(--warn); border-color:var(--warn) }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+  .log { display:grid; gap:8px; margin-top:10px; max-height:46vh; overflow:auto }
+  .msg { border-left:3px solid var(--line); padding-left:10px }
+  .msg small { color:var(--mute); display:block }
+  .status { font-size:13px; color:var(--mute); margin-top:6px; min-height:1.4em }
+  .bar { height:6px; background:var(--line); border-radius:3px; overflow:hidden; margin-top:8px }
+  .bar i { display:block; height:100%; width:0; background:var(--accent) }
+</style>
+</head>
+<body>
+<main>
+  <h1>Переводчик звонков</h1>
+
+  <section class="card">
+    <h2>Ключи и устройства</h2>
+    <div class="grid">
+      <label>Ключ Groq <input id="groqKey" type="password" autocomplete="off"></label>
+      <label>Ключ Cartesia <input id="cartesiaKey" type="password" autocomplete="off"></label>
+      <label>ID голоса Cartesia <input id="voiceId" type="text"></label>
+      <label>Модель перевода (Groq) <input id="chatModel" type="text" value="llama-3.3-70b-versatile"></label>
+      <label>Звук врача (вход) <select id="inDev"></select></label>
+      <label>Мой микрофон <select id="micDev"></select></label>
+      <label>Куда играть мой голос (выход) <select id="outDev"></select></label>
+      <label>Клон голоса: образец 3–10 сек <input id="cloneFile" type="file" accept="audio/*"></label>
+    </div>
+    <div class="status" id="setupStatus"></div>
+  </section>
+
+  <div class="lanes">
+    <section class="card">
+      <h2>Врач говорит по-немецки, вижу по-русски</h2>
+      <button id="listenBtn" class="primary">Слушать</button>
+      <div class="bar"><i id="level"></i></div>
+      <div class="status" id="listenStatus"></div>
+      <div class="log" id="inLog"></div>
+    </section>
+
+    <section class="card">
+      <h2>Я говорю по-русски, звучит по-немецки</h2>
+      <button id="talkBtn" class="primary">Держи и говори (или пробел)</button>
+      <div class="status" id="talkStatus"></div>
+      <div class="log" id="outLog"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+// Скелет. Ключи хранятся только в localStorage этого браузера.
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return localStorage.getItem(k) } catch { return null } },
+  set(k,v){ try { localStorage.setItem(k,v) } catch {} }
+};
+for (const id of ['groqKey','cartesiaKey','voiceId','chatModel']) {
+  const el = $(id); const v = store.get(id); if (v) el.value = v;
+  el.addEventListener('change', () => store.set(id, el.value.trim()));
+}
+
+// ---------- устройства ----------
+async function fillDevices() {
+  try { (await navigator.mediaDevices.getUserMedia({audio:true})).getTracks().forEach(t => t.stop()) } catch (e) { $('setupStatus').textContent = 'Нет доступа к микрофону: ' + e.message; return }
+  const list = await navigator.mediaDevices.enumerateDevices();
+  const fill = (sel, kind) => {
+    sel.innerHTML = '';
+    for (const d of list.filter(d => d.kind === kind)) sel.add(new Option(d.label || d.deviceId, d.deviceId));
+    const saved = store.get(sel.id); if (saved) sel.value = saved;
+    sel.addEventListener('change', () => store.set(sel.id, sel.value));
+  };
+  fill($('inDev'), 'audioinput'); fill($('micDev'), 'audioinput'); fill($('outDev'), 'audiooutput');
+}
+fillDevices();
+
+// ---------- Groq: распознавание и перевод ----------
+// ЗАМЕНА ДВИЖКА: чтобы распознавать локально через WASM/WebGPU, подмени transcribe()
+// на вызов Whisper из transformers.js (динамический import() с cdn.jsdelivr.net).
+async function transcribe(blob, lang) {
+  const fd = new FormData();
+  fd.append('file', blob, 'seg.webm');
+  fd.append('model', 'whisper-large-v3-turbo');
+  fd.append('language', lang);
+  fd.append('response_format', 'json');
+  const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + $('groqKey').value.trim() }, body: fd
+  });
+  if (!r.ok) throw new Error('Groq распознавание: ' + r.status + ' ' + await r.text());
+  return (await r.json()).text.trim();
+}
+
+async function translate(text, from, to) {
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + $('groqKey').value.trim(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: $('chatModel').value.trim(),
+      temperature: 0.2,
+      messages: [
+        { role: 'system', content: `Ты синхронный переводчик телефонного разговора с врачебной регистратурой или службой в Германии. Переведи с ${from} на ${to}. Выведи только перевод, без пояснений. Сохраняй числа, даты и время точно.` },
+        { role: 'user', content: text }
+      ]
+    })
+  });
+  if (!r.ok) throw new Error('Groq перевод: ' + r.status + ' ' + await r.text());
+  return (await r.json()).choices[0].message.content.trim();
+}
+
+// ---------- Cartesia: озвучка и клон голоса ----------
+const CARTESIA_VERSION = '2026-08-14';
+async function speakGerman(text) {
+  const r = await fetch('https://api.cartesia.ai/tts/bytes', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + $('cartesiaKey').value.trim(), 'Cartesia-Version': CARTESIA_VERSION, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model_id: 'sonic-3.6', transcript: text, voice: $('voiceId').value.trim(), language: 'de',
+      output_format: { container: 'wav', encoding: 'pcm_s16le', sample_rate: 44100 }
+    })
+  });
+  if (!r.ok) throw new Error('Cartesia: ' + r.status + ' ' + await r.text());
+  const url = URL.createObjectURL(await r.blob());
+  const audio = new Audio(url);
+  if (audio.setSinkId && $('outDev').value) await audio.setSinkId($('outDev').value);
+  speaking = true;
+  audio.onended = () => { speaking = false; URL.revokeObjectURL(url) };
+  await audio.play();
+}
+
+$('cloneFile').addEventListener('change', async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $('setupStatus').textContent = 'Клонирую голос…';
+  try {
+    const fd = new FormData();
+    fd.append('clip', f); fd.append('name', 'Мой голос'); fd.append('language', 'ru'); fd.append('mode', 'similarity');
+    const r = await fetch('https://api.cartesia.ai/voices/clone', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + $('cartesiaKey').value.trim(), 'Cartesia-Version': CARTESIA_VERSION }, body: fd
+    });
+    if (!r.ok) throw new Error(r.status + ' ' + await r.text());
+    const v = await r.json();
+    $('voiceId').value = v.id; store.set('voiceId', v.id);
+    $('setupStatus').textContent = 'Голос готов: ' + v.id;
+  } catch (err) { $('setupStatus').textContent = 'Ошибка клона: ' + err.message }
+});
+
+// ---------- вывод в журнал ----------
+function addMsg(logId, original, translated) {
+  const d = document.createElement('div'); d.className = 'msg';
+  const s = document.createElement('small'); s.textContent = original;
+  const t = document.createElement('div'); t.textContent = translated;
+  d.append(s, t);
+  const log = $(logId); log.prepend(d);
+}
+
+// ---------- линия врача: слушаем, режем по паузам ----------
+let speaking = false, listening = false, listenStream, rafId;
+$('listenBtn').addEventListener('click', async () => {
+  if (listening) return stopListening();
+  try {
+    listenStream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: $('inDev').value }, echoCancellation: false, noiseSuppression: false } });
+  } catch (e) { $('listenStatus').textContent = e.message; return }
+  listening = true; $('listenBtn').textContent = 'Остановить'; $('listenBtn').classList.add('live');
+  runVad(listenStream);
+});
+function stopListening() {
+  listening = false; cancelAnimationFrame(rafId);
+  listenStream?.getTracks().forEach(t => t.stop());
+  $('listenBtn').textContent = 'Слушать'; $('listenBtn').classList.remove('live'); $('level').style.width = 0;
+}
+function runVad(stream) {
+  const ctx = new AudioContext(); const an = ctx.createAnalyser(); an.fftSize = 1024;
+  ctx.createMediaStreamSource(stream).connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  const THRESH = 0.03, SILENCE_MS = 800, MIN_MS = 600;
+  let rec = null, chunks = [], startedAt = 0, lastVoice = 0;
+  const tick = () => {
+    if (!listening) { ctx.close(); return }
+    an.getByteTimeDomainData(buf);
+    let peak = 0; for (const b of buf) peak = Math.max(peak, Math.abs(b - 128) / 128);
+    $('level').style.width = Math.min(100, peak * 300) + '%';
+    const now = performance.now();
+    if (peak > THRESH && !speaking) {
+      lastVoice = now;
+      if (!rec) {
+        chunks = []; rec = new MediaRecorder(stream); startedAt = now;
+        rec.ondataavailable = e => chunks.push(e.data);
+        const r = rec;
+        const began = startedAt;
+        rec.onstop = () => handleSegment(new Blob(chunks, { type: r.mimeType }), lastVoice - began >= MIN_MS);
+        rec.start();
+      }
+    } else if (rec && now - lastVoice > SILENCE_MS) { rec.stop(); rec = null }
+    rafId = requestAnimationFrame(tick);
+  };
+  tick();
+}
+async function handleSegment(blob, longEnough) {
+  if (!longEnough) return;
+  $('listenStatus').textContent = 'Перевожу…';
+  try {
+    const de = await transcribe(blob, 'de'); if (!de) return;
+    const ru = await translate(de, 'немецкого', 'русский');
+    addMsg('inLog', de, ru); $('listenStatus').textContent = '';
+  } catch (e) { $('listenStatus').textContent = e.message }
+}
+
+// ---------- моя речь: зажал, сказал, отпустил ----------
+let myRec = null, myChunks = [], myStream;
+async function startTalk() {
+  if (myRec) return;
+  try { myStream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: $('micDev').value } } }) }
+  catch (e) { $('talkStatus').textContent = e.message; return }
+  myChunks = []; myRec = new MediaRecorder(myStream);
+  myRec.ondataavailable = e => myChunks.push(e.data);
+  const r = myRec;
+  myRec.onstop = async () => {
+    myStream.getTracks().forEach(t => t.stop()); myRec = null;
+    const blob = new Blob(myChunks, { type: r.mimeType });
+    $('talkStatus').textContent = 'Перевожу…';
+    try {
+      const ru = await transcribe(blob, 'ru'); if (!ru) { $('talkStatus').textContent = ''; return }
+      const de = await translate(ru, 'русского', 'немецкий');
+      addMsg('outLog', ru, de);
+      $('talkStatus').textContent = 'Говорю…';
+      await speakGerman(de); $('talkStatus').textContent = '';
+    } catch (e) { $('talkStatus').textContent = e.message }
+  };
+  myRec.start(); $('talkStatus').textContent = 'Записываю…'; $('talkBtn').classList.add('live');
+}
+function endTalk() { if (myRec && myRec.state === 'recording') myRec.stop(); $('talkBtn').classList.remove('live') }
+const tb = $('talkBtn');
+tb.addEventListener('pointerdown', startTalk); tb.addEventListener('pointerup', endTalk); tb.addEventListener('pointerleave', endTalk);
+addEventListener('keydown', e => { if (e.code === 'Space' && !e.repeat && document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'SELECT') { e.preventDefault(); startTalk() } });
+addEventListener('keyup', e => { if (e.code === 'Space') endTalk() });
+</script>
+</body>
+</html>
